@@ -1,0 +1,86 @@
+name: Dump firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Firmware download link
+        required: true
+        type: string
+      push:
+        description: Push the dump to a (public) GitHub repo
+        type: boolean
+        default: false
+      skip_gms:
+        description: Skip GMS files when pushing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      TERM: xterm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune -af
+          df -h .
+
+      - name: Install dependencies
+        run: |
+          bash setup.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Configure push
+        if: inputs.push
+        env:
+          DUMP_TOKEN: ${{ secrets.DUMP_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+        run: |
+          [ -n "$DUMP_TOKEN" ] || { echo "::error::DUMP_TOKEN secret is missing"; exit 1; }
+          printf '%s' "$DUMP_TOKEN" > .github_token
+          printf '%s' "$OWNER" > .github_orgname
+          # dumper.sh picks the user or org API by comparing user.name to the owner
+          if [ "$OWNER_TYPE" = "User" ]; then
+            git config --global user.name "$OWNER"
+          else
+            git config --global user.name "github-actions"
+          fi
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git lfs install
+
+      - name: Dump
+        env:
+          FIRMWARE_URL: ${{ inputs.url }}
+          DUMPRX_SKIP_GMS_PUSH: ${{ inputs.skip_gms }}
+        run: |
+          case "$FIRMWARE_URL" in
+            http://*|https://*) ;;
+            *) echo "::error::url must start with http:// or https://"; exit 1 ;;
+          esac
+          bash dumper.sh "$FIRMWARE_URL"
+          # the script can finish without extracting anything
+          [ -n "$(find out -name build.prop -print -quit)" ] || { echo "::error::no build.prop in out/, dump likely failed"; exit 1; }
+
+      - name: Upload dump as artifact
+        if: ${{ !inputs.push }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-dump
+          path: out/
+          include-hidden-files: false
+          retention-days: 3
+
+      - name: Remove token
+        if: always()
+        run: rm -f .github_token
